@@ -1,0 +1,11 @@
+clipcoin_cookies.json
+clipcoin_cookies.bak
+*.bak
+*.bak_*
+*.old
+*.tmp
+__pycache__/
+*.pyc
+captcha_*.jpg
+captcha_*.png
+*.log
