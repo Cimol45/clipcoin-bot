@@ -110,12 +110,10 @@ def split_queue(queue_path, n=3):
     return templates
 
 
-def _segment_main_icons(main_img, min_area=120, max_area=9000):
+def _segment_standard(main_img, min_area=100, max_area=3000):
     mask = _mask_dark_bg(main_img)
-    # tutup celah kecil pada garis ikon, lalu buka noise
-    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8), iterations=1)
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
     opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
-
     contours, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     icons = []
     for cnt in contours:
@@ -123,9 +121,8 @@ def _segment_main_icons(main_img, min_area=120, max_area=9000):
         if area < min_area or area > max_area:
             continue
         x, y, w, h = cv2.boundingRect(cnt)
-        if w < 10 or h < 10:
+        if w < 10 or h < 10 or w > 75 or h > 75:
             continue
-        # ambil mask stroke asli dalam bbox (bukan mask hasil dilasi)
         sub = mask[y:y+h, x:x+w].copy()
         trimmed, offset = _trim_mask(sub, pad=1)
         if trimmed is None:
@@ -133,7 +130,6 @@ def _segment_main_icons(main_img, min_area=120, max_area=9000):
         cnt2 = _largest_contour(trimmed)
         if cnt2 is None:
             continue
-        # koordinat pusat global = bbox + offset trim + center trimmed
         ox, oy = offset[0], offset[1]
         cx = x + ox + trimmed.shape[1] / 2.0
         cy = y + oy + trimmed.shape[0] / 2.0
@@ -144,10 +140,73 @@ def _segment_main_icons(main_img, min_area=120, max_area=9000):
             "contour": cnt2,
             "area": area,
         })
-    # simpan debug mask
+    icons.sort(key=lambda d: -d["area"])
+    return icons
+
+
+def _segment_by_color(main_img, min_area=90, max_area=3200, k_clusters=5):
+    """Pisahkan ikon berdasarkan warna (chromaticity K-Means)."""
+    mask = _mask_dark_bg(main_img)
+    ys, xs = np.where(mask > 0)
+    if len(xs) < 80:
+        return []
+
+    rgb = cv2.cvtColor(main_img, cv2.COLOR_BGR2RGB)
+    pixels = rgb[ys, xs].astype(np.float32)
+    denom = pixels.sum(axis=1, keepdims=True) + 1e-6
+    chroma = pixels[:, :2] / denom  # r/sum, g/sum
+
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 1.0)
+    _, labels, _ = cv2.kmeans(chroma, k_clusters, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+    labels = labels.flatten()
+
+    icons = []
+    for k in range(k_clusters):
+        sel = labels == k
+        if int(sel.sum()) < 30:
+            continue
+        cmask = np.zeros(mask.shape, dtype=np.uint8)
+        cmask[ys[sel], xs[sel]] = 255
+        cmask = cv2.morphologyEx(cmask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
+        contours, _ = cv2.findContours(cmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < min_area or area > max_area:
+                continue
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < 10 or h < 10 or w > 80 or h > 80:
+                continue
+            sub = cmask[y:y+h, x:x+w].copy()
+            trimmed, offset = _trim_mask(sub, pad=1)
+            if trimmed is None:
+                continue
+            cnt2 = _largest_contour(trimmed)
+            if cnt2 is None:
+                continue
+            ox, oy = offset[0], offset[1]
+            cx = x + ox + trimmed.shape[1] / 2.0
+            cy = y + oy + trimmed.shape[0] / 2.0
+            icons.append({
+                "bbox": (x, y, w, h),
+                "center": (cx, cy),
+                "mask": trimmed,
+                "contour": cnt2,
+                "area": area,
+            })
+    icons.sort(key=lambda d: -d["area"])
+    return icons
+
+
+def _segment_main_icons(main_img, min_area=120, max_area=9000):
+    icons = _segment_standard(main_img)
+    too_big = any((ic["bbox"][2] > 75 or ic["bbox"][3] > 75) for ic in icons)
+    if len(icons) < 3 or too_big:
+        alt = _segment_by_color(main_img)
+        if len(alt) > len(icons) or (len(alt) >= 3 and too_big):
+            icons = alt
+    icons = icons[:5]
     try:
-        cv2.imwrite(os.path.expanduser("~/captcha_main_mask.png"), mask)
-        cv2.imwrite(os.path.expanduser("~/captcha_main_mask_opened.png"), opened)
+        cv2.imwrite(os.path.expanduser("~/captcha_main_mask.png"), _mask_dark_bg(main_img))
     except Exception:
         pass
     return icons
@@ -221,7 +280,7 @@ def solve_icon_captcha(queue_path, main_path, n_clicks=3, debug=True):
 
 # ============ AUTO-UPDATE CONFIG ============
 UPDATE_BASE_URL = "https://raw.githubusercontent.com/Cimol45/clipcoin-bot/main/"
-BOT_VERSION = "1.0.0"
+BOT_VERSION = "1.0.1"
 VERSION_FILE = "version.json"
 _AUTO_UPDATE_LOCK = ".clipcoin_update.lock"
 
@@ -679,7 +738,7 @@ def process_task(session, current_ip):
         
         if claim_res.get("status") == "data" and "image" in claim_res.get("data", {}):
             import json as _json
-            for attempt in range(3):
+            for attempt in range(5):
                 data = claim_res.get("data", {})
                 _dump = {k: v for k, v in data.items() if k not in ("image", "queue")}
                 print(f"{C_CYAN}[debug] data captcha (tanpa image/queue): {_json.dumps(_dump, ensure_ascii=False)}{C_RESET}")
@@ -702,7 +761,14 @@ def process_task(session, current_ip):
 
                 coords = solve_icon_captcha(queue_path, CAPTCHA_FILE, n_clicks=3)
                 if not coords:
-                    print(f"{C_RED}[!] Solver ikon gagal menentukan koordinat.{C_RESET}")
+                    print(f"{C_RED}[!] Solver gagal menentukan koordinat (percobaan {attempt+1}/5), minta captcha baru...{C_RESET}")
+                    try:
+                        r_new2 = session.post(f"{BASE_URL}/api/user/captcha/check/", data={"refreshTask": "0"}, timeout=(5, 20))
+                        claim_res = r_new2.json()
+                        if claim_res.get("status") == "data" and "image" in claim_res.get("data", {}):
+                            continue
+                    except Exception:
+                        pass
                     return "CAPTCHA"
 
                 print(f"{C_CYAN}[i] Koordinat klik target: {coords}{C_RESET}")
@@ -858,10 +924,10 @@ def main():
             time.sleep(jeda)
             
         elif status == "CAPTCHA":
-            print(f"\n{C_RED}⏳ Bot berhenti karena CAPTCHA.{C_RESET}")
-            print(f"{C_CYAN}Silakan buka browser, selesaikan CAPTCHA, ambil cookie baru, dan jalankan ulang bot.{C_RESET}")
-            break 
-            
+            wait_cap = 45
+            print(f"\n{C_YELLOW}⏳ CAPTCHA belum selesai. Coba lagi dalam {wait_cap} detik...{C_RESET}")
+            time.sleep(wait_cap)
+            continue
         elif status == "AUTH_ERROR":
             print(f"\n{C_RED}{C_BOLD}[!] SESI MATI / COOKIE KEDALUWARSA!{C_RESET}")
             if not setup_cookie(): break
