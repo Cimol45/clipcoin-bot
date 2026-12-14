@@ -1,0 +1,9 @@
+{
+  "version": "1.0.0",
+  "files": {
+    "clipcoin.py": "https://raw.githubusercontent.com/Cimol45/clipcoin-bot/main/clipcoin.py"
+  },
+  "sha256": {
+    "clipcoin.py": "7b4703518a904129d53c0a240b8d7464af84a32bd70d2e18a0ce8bafe7189104"
+  }
+}
